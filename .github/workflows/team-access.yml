@@ -1,0 +1,45 @@
+name: Team access
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: team-access
+
+jobs:
+  core-admin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Give the core team admin on every repo
+        env:
+          GH_TOKEN: ${{ secrets.CORE_ADMIN_TOKEN }}
+          ORG: Open-HMG
+          TEAM: core
+        run: |
+          set -eu
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::The CORE_ADMIN_TOKEN secret is not set."
+            exit 1
+          fi
+          repos=$(gh api --paginate "orgs/$ORG/repos?per_page=100&type=all" \
+            --jq '.[] | select(.archived | not) | .name')
+          fail=0
+          for repo in $repos; do
+            if gh api -H "Accept: application/vnd.github.v3.repository+json" \
+              "orgs/$ORG/teams/$TEAM/repos/$ORG/$repo" --jq '.permissions.admin' 2>/dev/null | grep -qx true; then
+              echo "$repo: $TEAM already admin"
+              continue
+            fi
+            if gh api -X PUT "orgs/$ORG/teams/$TEAM/repos/$ORG/$repo" -f permission=admin >/dev/null; then
+              echo "$repo: $TEAM is now admin"
+            else
+              echo "::error::$repo: could not give $TEAM admin"
+              fail=1
+            fi
+          done
+          exit $fail

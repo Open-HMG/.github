@@ -14,7 +14,44 @@ jobs:
   core-admin:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      issues: write
     steps:
+      - name: Warn a week before the token expires
+        env:
+          TOKEN: ${{ secrets.CORE_ADMIN_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: VysseCodes
+          TITLE: CORE_ADMIN_TOKEN expires soon
+        run: |
+          set -eu
+          [ -n "$TOKEN" ] || exit 0
+          # GitHub sends a token's expiry in this header; a token with no expiry gets none.
+          expires=$(curl -sSI -H "Authorization: Bearer $TOKEN" https://api.github.com/rate_limit \
+            | grep -i '^github-authentication-token-expiration:' | cut -d' ' -f2- | tr -d '\r' || true)
+          open=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number // empty')
+          if [ -z "$expires" ]; then
+            echo "Token has no expiry date."
+            exit 0
+          fi
+          days=$(( ($(date -d "$expires" +%s) - $(date +%s)) / 86400 ))
+          echo "Token expires $expires ($days days)."
+          if [ "$days" -le 7 ]; then
+            echo "::warning::CORE_ADMIN_TOKEN expires $expires ($days days)."
+            if [ -z "$open" ]; then
+              gh issue create --title "$TITLE" --assignee "$OWNER" --body "The token behind \`team-access.yml\` expires **$expires** ($days days). Make a new one with the same permissions (see the README) and replace the secret:
+
+          \`\`\`
+          gh secret set CORE_ADMIN_TOKEN -R $GH_REPO
+          \`\`\`
+
+          This issue closes on its own at the next run after the new token is in."
+            fi
+          elif [ -n "$open" ]; then
+            gh issue close "$open" --comment "New token in place: it expires $expires."
+          fi
+
       - name: Give the core team admin on every repo
         env:
           GH_TOKEN: ${{ secrets.CORE_ADMIN_TOKEN }}

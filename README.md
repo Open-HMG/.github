@@ -15,8 +15,8 @@ Open-HMG, all repositories, with these permissions:
 - Organization: Members (read and write)
 
 The token can change access on every repo, so this repo's `main` is protected and `core` reviews
-every change. When the token expires the run fails and GitHub emails the owner; make a new one and
-replace the secret.
+every change. Seven days before the token expires, the workflow opens an issue here assigned to
+VysseCodes; make a new token, replace the secret, and the next run closes the issue.
 
 ## Note on this repo's name
 

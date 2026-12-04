@@ -1,0 +1,126 @@
+name: Org bot
+
+# Open-HMG's housekeeping, run as the org's own GitHub App (open-hmg-bot; see the README):
+# - the core team has admin on every repo;
+# - every release/* branch has its repo's current CODEOWNERS (a branch keeps the file it was cut
+#   with, and GitHub reads code owners from a PR's base branch).
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "Only this repo (empty: every repo)"
+        required: false
+        default: ""
+      dry_run:
+        description: "CODEOWNERS: say what would change, open no PR"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: org-bot
+
+jobs:
+  org-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Token for the org's app
+        id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.ORG_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.ORG_BOT_PRIVATE_KEY }}
+          owner: Open-HMG
+
+      - name: List the repos
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ORG: Open-HMG
+          ONLY: ${{ inputs.repo }}
+        run: |
+          set -eu
+          if [ -n "$ONLY" ]; then
+            echo "$ONLY" > "$RUNNER_TEMP/repos"
+          else
+            gh api --paginate "orgs/$ORG/repos?per_page=100&type=all" \
+              --jq '.[] | select(.archived | not) | .name' > "$RUNNER_TEMP/repos"
+          fi
+          wc -l < "$RUNNER_TEMP/repos"
+
+      - name: Give the core team admin on every repo
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ORG: Open-HMG
+          TEAM: core
+        run: |
+          set -eu
+          fail=0
+          while read -r repo; do
+            if gh api -H "Accept: application/vnd.github.v3.repository+json" \
+              "orgs/$ORG/teams/$TEAM/repos/$ORG/$repo" --jq '.permissions.admin' 2>/dev/null | grep -qx true; then
+              echo "$repo: $TEAM already admin"
+              continue
+            fi
+            if gh api -X PUT "orgs/$ORG/teams/$TEAM/repos/$ORG/$repo" -f permission=admin >/dev/null; then
+              echo "$repo: $TEAM is now admin"
+            else
+              echo "::error::$repo: could not give $TEAM admin"
+              fail=1
+            fi
+          done < "$RUNNER_TEMP/repos"
+          exit $fail
+
+      - name: Keep every release branch's CODEOWNERS as on the default branch
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ORG: Open-HMG
+          DRY: ${{ inputs.dry_run && '1' || '' }}
+          F: .github/CODEOWNERS
+        run: |
+          set -eu
+          fail=0
+          while read -r repo; do
+            R="$ORG/$repo"
+            def=$(gh api "repos/$R" --jq .default_branch)
+            # the blob sha: equal shas, equal files
+            want=$(gh api "repos/$R/contents/$F?ref=$def" --jq .sha 2>/dev/null) || { echo "$repo: no CODEOWNERS on $def"; continue; }
+            for b in $(gh api --paginate "repos/$R/branches?per_page=100" --jq '.[].name | select(startswith("release/"))'); do
+              have=$(gh api "repos/$R/contents/$F?ref=$b" --jq .sha 2>/dev/null || true)
+              if [ "$have" = "$want" ]; then echo "$repo $b: same as $def"; continue; fi
+              # a PR into this branch that already changes CODEOWNERS (ours from an earlier run, or
+              # someone's own): leave it to its reviewers
+              open=$(gh pr list -R "$R" --base "$b" --state open --limit 100 --json number,files \
+                --jq "[.[] | select(any(.files[]; .path == \"$F\")) | .number] | first // empty")
+              if [ -n "$open" ]; then echo "$repo $b: differs, PR #$open open"; continue; fi
+              if [ -n "$DRY" ]; then echo "$repo $b: differs from $def, would open a PR"; continue; fi
+              head="codeowners/$b"
+              base=$(gh api "repos/$R/git/ref/heads/$b" --jq .object.sha)
+              if gh api "repos/$R/git/ref/heads/$head" >/dev/null 2>&1; then
+                gh api -X PATCH "repos/$R/git/refs/heads/$head" -f sha="$base" -F force=true >/dev/null
+              else
+                gh api -X POST "repos/$R/git/refs" -f ref="refs/heads/$head" -f sha="$base" >/dev/null
+              fi
+              content=$(gh api "repos/$R/contents/$F?ref=$def" --jq .content | tr -d '\n')
+              set -- -f message="CODEOWNERS on $b: as on $def" -f content="$content" -f branch="$head"
+              [ -z "$have" ] || set -- "$@" -f sha="$have"
+              if ! gh api -X PUT "repos/$R/contents/$F" "$@" >/dev/null; then
+                echo "::error::$repo $b: couldn't write CODEOWNERS on $head"; fail=1; continue
+              fi
+              if url=$(gh pr create -R "$R" --base "$b" --head "$head" \
+                --title "CODEOWNERS on $b: as on $def" \
+                --body "\`$b\` still has the CODEOWNERS it was cut with. GitHub reads code owners from a PR's base branch, so reviews into \`$b\` go to the old owners. This copies \`$def\`'s \`$F\` as is.
+
+          Opened by the org bot ([Open-HMG/.github](https://github.com/Open-HMG/.github)), which checks every hour. A code owner of \`.github/\` on \`$b\` approves it."); then
+                echo "$repo $b: opened $url"
+              else
+                echo "::error::$repo $b: couldn't open the PR"; fail=1
+              fi
+            done
+          done < "$RUNNER_TEMP/repos"
+          exit $fail

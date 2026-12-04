@@ -1,13 +1,16 @@
 name: Org bot
 
 # Open-HMG's housekeeping, run as the org's own GitHub App (open-hmg-bot; see the README):
-# - the core team has admin on every repo;
-# - every release/* branch has its repo's current CODEOWNERS (a branch keeps the file it was cut
-#   with, and GitHub reads code owners from a PR's base branch).
+# - every hour: the core team has admin on every repo, and every release/* branch has its repo's
+#   current CODEOWNERS (a branch keeps the file it was cut with, and GitHub reads code owners from
+#   a PR's base branch);
+# - every Monday: branch cleanup in the public repos (see the README).
+# This repo and its logs are public: a private repo is never named here, only "(private repo)".
 
 on:
   schedule:
     - cron: "23 * * * *"
+    - cron: "41 4 * * 1"
   workflow_dispatch:
     inputs:
       repo:
@@ -15,7 +18,11 @@ on:
         required: false
         default: ""
       dry_run:
-        description: "CODEOWNERS: say what would change, open no PR"
+        description: "Say what would change; open, delete and edit nothing"
+        type: boolean
+        default: false
+      cleanup:
+        description: "Run the branch cleanup too (otherwise Mondays only)"
         type: boolean
         default: false
 
@@ -24,10 +31,17 @@ permissions: {}
 concurrency:
   group: org-bot
 
+env:
+  ORG: Open-HMG
+  # left out of the branch cleanup and its report: their owners tidy them
+  CLEANUP_SKIP: "projection-ev-routing projection-tbt"
+
 jobs:
   org-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    permissions:
+      issues: write   # the branch report, an issue in this repo
     steps:
       - name: Token for the org's app
         id: app
@@ -40,36 +54,37 @@ jobs:
       - name: List the repos
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          ORG: Open-HMG
           ONLY: ${{ inputs.repo }}
         run: |
           set -eu
+          # "<name> <visibility>" per line
+          gh api --paginate "orgs/$ORG/repos?per_page=100&type=all" \
+            --jq '.[] | select(.archived | not) | "\(.name) \(.visibility)"' > "$RUNNER_TEMP/all"
           if [ -n "$ONLY" ]; then
-            echo "$ONLY" > "$RUNNER_TEMP/repos"
+            grep "^$ONLY " "$RUNNER_TEMP/all" > "$RUNNER_TEMP/repos" || { echo "::error::no such repo"; exit 1; }
           else
-            gh api --paginate "orgs/$ORG/repos?per_page=100&type=all" \
-              --jq '.[] | select(.archived | not) | .name' > "$RUNNER_TEMP/repos"
+            cp "$RUNNER_TEMP/all" "$RUNNER_TEMP/repos"
           fi
-          wc -l < "$RUNNER_TEMP/repos"
+          echo "$(wc -l < "$RUNNER_TEMP/repos") repo(s)"
 
       - name: Give the core team admin on every repo
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          ORG: Open-HMG
           TEAM: core
         run: |
           set -eu
           fail=0
-          while read -r repo; do
+          while read -r repo vis; do
+            [ "$vis" = public ] && show=$repo || show="(private repo)"
             if gh api -H "Accept: application/vnd.github.v3.repository+json" \
               "orgs/$ORG/teams/$TEAM/repos/$ORG/$repo" --jq '.permissions.admin' 2>/dev/null | grep -qx true; then
-              echo "$repo: $TEAM already admin"
+              echo "$show: $TEAM already admin"
               continue
             fi
-            if gh api -X PUT "orgs/$ORG/teams/$TEAM/repos/$ORG/$repo" -f permission=admin >/dev/null; then
-              echo "$repo: $TEAM is now admin"
+            if gh api -X PUT "orgs/$ORG/teams/$TEAM/repos/$ORG/$repo" -f permission=admin >/dev/null 2>&1; then
+              echo "$show: $TEAM is now admin"
             else
-              echo "::error::$repo: could not give $TEAM admin"
+              echo "::error::$show: could not give $TEAM admin"
               fail=1
             fi
           done < "$RUNNER_TEMP/repos"
@@ -79,26 +94,27 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          ORG: Open-HMG
           DRY: ${{ inputs.dry_run && '1' || '' }}
           F: .github/CODEOWNERS
         run: |
           set -eu
           fail=0
-          while read -r repo; do
+          while read -r repo vis; do
+            [ "$vis" = public ] && show=$repo || show="(private repo)"
             R="$ORG/$repo"
             def=$(gh api "repos/$R" --jq .default_branch)
             # the blob sha: equal shas, equal files
-            want=$(gh api "repos/$R/contents/$F?ref=$def" --jq .sha 2>/dev/null) || { echo "$repo: no CODEOWNERS on $def"; continue; }
+            want=$(gh api "repos/$R/contents/$F?ref=$def" --jq .sha 2>/dev/null) || { echo "$show: no CODEOWNERS"; continue; }
             for b in $(gh api --paginate "repos/$R/branches?per_page=100" --jq '.[].name | select(startswith("release/"))'); do
+              [ "$vis" = public ] && where="$repo $b" || where="(private repo) a release branch"
               have=$(gh api "repos/$R/contents/$F?ref=$b" --jq .sha 2>/dev/null || true)
-              if [ "$have" = "$want" ]; then echo "$repo $b: same as $def"; continue; fi
+              if [ "$have" = "$want" ]; then echo "$where: same as $def"; continue; fi
               # a PR into this branch that already changes CODEOWNERS (ours from an earlier run, or
               # someone's own): leave it to its reviewers
               open=$(gh pr list -R "$R" --base "$b" --state open --limit 100 --json number,files \
                 --jq "[.[] | select(any(.files[]; .path == \"$F\")) | .number] | first // empty")
-              if [ -n "$open" ]; then echo "$repo $b: differs, PR #$open open"; continue; fi
-              if [ -n "$DRY" ]; then echo "$repo $b: differs from $def, would open a PR"; continue; fi
+              if [ -n "$open" ]; then echo "$where: differs, a PR is open"; continue; fi
+              if [ -n "$DRY" ]; then echo "$where: differs from $def, would open a PR"; continue; fi
               head="codeowners/$b"
               base=$(gh api "repos/$R/git/ref/heads/$b" --jq .object.sha)
               if gh api "repos/$R/git/ref/heads/$head" >/dev/null 2>&1; then
@@ -109,18 +125,102 @@ jobs:
               content=$(gh api "repos/$R/contents/$F?ref=$def" --jq .content | tr -d '\n')
               set -- -f message="CODEOWNERS on $b: as on $def" -f content="$content" -f branch="$head"
               [ -z "$have" ] || set -- "$@" -f sha="$have"
-              if ! gh api -X PUT "repos/$R/contents/$F" "$@" >/dev/null; then
-                echo "::error::$repo $b: couldn't write CODEOWNERS on $head"; fail=1; continue
+              if ! gh api -X PUT "repos/$R/contents/$F" "$@" >/dev/null 2>&1; then
+                echo "::error::$where: couldn't write CODEOWNERS"; fail=1; continue
               fi
-              if url=$(gh pr create -R "$R" --base "$b" --head "$head" \
+              if gh pr create -R "$R" --base "$b" --head "$head" \
                 --title "CODEOWNERS on $b: as on $def" \
                 --body "\`$b\` still has the CODEOWNERS it was cut with. GitHub reads code owners from a PR's base branch, so reviews into \`$b\` go to the old owners. This copies \`$def\`'s \`$F\` as is.
 
-          Opened by the org bot ([Open-HMG/.github](https://github.com/Open-HMG/.github)), which checks every hour. A code owner of \`.github/\` on \`$b\` approves it."); then
-                echo "$repo $b: opened $url"
+          Opened by the org bot ([Open-HMG/.github](https://github.com/Open-HMG/.github)), which checks every hour. A code owner of \`.github/\` on \`$b\` approves it." >/dev/null 2>&1; then
+                echo "$where: PR opened"
               else
-                echo "::error::$repo $b: couldn't open the PR"; fail=1
+                echo "::error::$where: couldn't open the PR"; fail=1
               fi
             done
           done < "$RUNNER_TEMP/repos"
+          exit $fail
+
+      - name: Branch cleanup (public repos)
+        if: ${{ !cancelled() && (github.event.schedule == '41 4 * * 1' || inputs.cleanup) }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          DRY: ${{ inputs.dry_run && '1' || '' }}
+        run: |
+          set -eu
+          now=$(date +%s)
+          days() { echo $(( (now - $(date -d "$1" +%s)) / 86400 )); }
+          report="$RUNNER_TEMP/report"; : > "$report"
+          fail=0
+          act() {   # act <what it does> <gh api args...>: done, or only said on a dry run
+            what=$1; shift
+            if [ -n "$DRY" ]; then echo "  would $what"; return 0; fi
+            if gh api "$@" >/dev/null 2>&1; then echo "  $what"; else echo "::error::$R: couldn't $what"; fail=1; fi
+          }
+          while read -r repo vis; do
+            [ "$vis" = public ] || continue
+            case " $CLEANUP_SKIP " in *" $repo "*) echo "$repo: left out"; continue ;; esac
+            R="$ORG/$repo"
+            echo "$repo:"
+            meta=$(gh api "repos/$R" --jq '"\(.default_branch) \(.delete_branch_on_merge)"')
+            def=${meta% *}
+            # 1. merged PR branches go at once from now on
+            [ "${meta#* }" = true ] || act "turn on deleting a PR's branch when it merges" -X PATCH "repos/$R" -F delete_branch_on_merge=true
+            # branches an open PR uses (as its branch or its base) are never touched
+            gh pr list -R "$R" --state open --limit 500 --json headRefName,baseRefName,isCrossRepository \
+              --jq '.[] | .baseRefName, (select(.isCrossRepository | not) | .headRefName)' | sort -u > "$RUNNER_TEMP/inuse"
+            # commits that carry a release tag (v*), for finished release branches
+            gh api --paginate "repos/$R/tags?per_page=100" --jq '.[] | select(.name | startswith("v")) | .commit.sha' | sort -u > "$RUNNER_TEMP/tagged"
+            gh api --paginate "repos/$R/branches?per_page=100" --jq '.[].name' > "$RUNNER_TEMP/branches"
+            rel=$(grep '^release/' "$RUNNER_TEMP/branches" || true)
+            while read -r b; do
+              [ "$b" = "$def" ] && continue
+              grep -qxF "$b" "$RUNNER_TEMP/inuse" && continue
+              tip=$(gh api "repos/$R/commits/$b" --jq '"\(.sha) \(.commit.committer.date) \(.author.login // "")"')
+              sha=${tip%% *}; rest=${tip#* }; when=${rest%% *}; who=${rest#* }
+              ahead=$(gh api "repos/$R/compare/$def...$sha" --jq .ahead_by)
+              case "$b" in
+                release/*)
+                  # 2. a finished release branch: its tip is a release tag and all of it is on the
+                  # default branch (no open PR into it, checked above). The tag stays, so the branch
+                  # can be made again from it for a later patch.
+                  if [ "$ahead" = 0 ] && grep -qxF "$sha" "$RUNNER_TEMP/tagged"; then
+                    act "delete $b (released, tagged and merged into $def)" -X DELETE "repos/$R/git/refs/heads/$b"
+                  fi
+                  continue ;;
+              esac
+              age=$(days "$when")
+              # 3. every commit already on the default branch or a release branch, untouched for 7 days
+              merged=
+              if [ "$ahead" = 0 ]; then merged=$def; else
+                for r in $rel; do
+                  [ "$(gh api "repos/$R/compare/$r...$sha" --jq .ahead_by)" = 0 ] && { merged=$r; break; }
+                done
+              fi
+              if [ -n "$merged" ]; then
+                [ "$age" -ge 7 ] && act "delete $b (all of it on $merged)" -X DELETE "repos/$R/git/refs/heads/$b"
+                continue
+              fi
+              # 4. work that isn't merged anywhere and has no PR: never deleted, listed after 30 days
+              if [ "$age" -ge 30 ]; then
+                echo "- **$repo** \`$b\`: $ahead commit(s) not on \`$def\`, last change ${when%%T*}${who:+ by @$who}" >> "$report"
+                echo "  listed $b (not merged, no PR, $age days)"
+              fi
+            done < "$RUNNER_TEMP/branches"
+          done < "$RUNNER_TEMP/repos"
+
+          # the report: one issue in this repo, kept up to date; closed when there's nothing to list
+          TITLE="Branches to look at"
+          export GH_TOKEN=${{ github.token }} GH_REPO=${{ github.repository }}
+          open=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number // empty')
+          if [ -s "$report" ]; then
+            body="Branches in Open-HMG's public repos with work that isn't merged anywhere, no open PR, and no change for 30 days or more. The org bot never deletes these: open a PR, delete the branch, or leave it. This list is rewritten every Monday.
+
+          $(cat "$report")"
+            if [ -n "$DRY" ]; then echo "would update \"$TITLE\":"; cat "$report"
+            elif [ -n "$open" ]; then gh issue edit "$open" --body "$body" >/dev/null
+            else gh issue create --title "$TITLE" --body "$body" >/dev/null; fi
+          elif [ -n "$open" ] && [ -z "$DRY" ]; then
+            gh issue close "$open" --comment "Nothing to look at any more."
+          fi
           exit $fail
